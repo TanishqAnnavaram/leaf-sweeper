@@ -14,6 +14,17 @@
   <p id="paused" hidden>Paused (press P)</p>
   <!-- FPS counter (press F to hide or show) -->
   <pre id="stats"></pre>
+  <!-- Contribution 3: density heatmap legend (shown only while H is on) -->
+  <div id="heatmap-legend" hidden>
+    <div class="hm-title">Leaf density <span class="hm-key">(H)</span></div>
+    <div class="hm-bar" aria-hidden="true"></div>
+    <div class="hm-labels">
+      <span>empty</span>
+      <span>full</span>
+      <span>over</span>
+    </div>
+    <div class="hm-cap">Pile cap: <span id="heatmap-cap">8</span> · red = overcrowded</div>
+  </div>
   <!-- Counter, progress bar and timer, bottom center -->
   <div id="hud">
     <span id="hud-count">Cleared 0 / 0</span>

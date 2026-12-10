@@ -158,3 +158,11 @@ export const STREAK_LIFE_MIN = 1.5;   // seconds a streak lives, at least
 export const STREAK_LIFE_MAX = 3;     // and at most
 export const STREAK_LENGTH_MAX = 40;  // world units
 export const STREAK_STRETCH = 0.06;   // a streak is as long as the distance the air moves in this many seconds
+
+// Contribution 4: adaptive leaf mesh LOD. Defined in lod.js; re-exported here so existing
+// `from './config.js'` imports keep working (levels, pixel thresholds, FPS hysteresis).
+export {
+  LOD_QUALITIES, LOD_DEFAULT,
+  LOD_PIXEL_LOW, LOD_PIXEL_MEDIUM, LOD_PIXEL_HIGH, LOD_TARGET_FPS,
+  LOD_FPS_DOWN, LOD_FPS_UP, LOD_DOWN_HOLD_MS, LOD_UP_HOLD_MS, LOD_COOLDOWN_MS,
+} from './lod.js';

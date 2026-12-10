@@ -51,7 +51,53 @@ export function createControls(settings) {
   // Step 10e: the wind streaks.
   tuning.addBinding(settings, 'streaks', { label: 'streaks' });
   tuning.addBinding(settings, 'streakCount', { label: 'streak count', min: 0, max: 2000, step: 50 });
-
+  tuning.addBinding(settings, 'normalMapping', { label: 'normal map' });
+  tuning.addBinding(settings, 'bumpStrength', {
+    label: 'bump strength',
+    min: 0,
+    max: 2,
+    step: 0.1,
+  });
+  // Contribution 2: gloss map + Blinn-Phong specular (M key).
+  tuning.addBinding(settings, 'glossMapping', { label: 'gloss map' });
+  tuning.addBinding(settings, 'shininess', {
+    label: 'shininess',
+    min: 1,
+    max: 128,
+    step: 1,
+  });
+  tuning.addBinding(settings, 'specularStrength', {
+    label: 'specular',
+    min: 0,
+    max: 1,
+    step: 0.05,
+  });
+  // Contribution 3: leaf density heatmap (H key).
+  tuning.addBinding(settings, 'heatmap', { label: 'density heatmap' });
+  tuning.addBinding(settings, 'heatmapOpacity', {
+    label: 'heatmap opacity',
+    min: 0,
+    max: 1,
+    step: 0.05,
+  });
+  tuning.addBinding(settings, 'heatmapSmooth', { label: 'heatmap smooth' });
+  // Contribution 4: leaf mesh LOD (Q key). Auto picks from screen size + FPS.
+  tuning.addBinding(settings, 'renderQuality', {
+    label: 'quality',
+    options: {
+      Auto: 'auto',
+      Low: 'low',
+      Medium: 'medium',
+      High: 'high',
+      Ultra: 'ultra',
+    },
+  });
+  tuning.addBinding(settings, 'lodActive', { label: 'active LOD', readonly: true });
+  tuning.addBinding(settings, 'lodVertices', {
+    label: 'vertices/leaf',
+    readonly: true,
+    format: (v) => String(Math.round(v)),
+  });
 
   return pane;
 }

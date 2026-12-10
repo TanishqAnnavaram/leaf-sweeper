@@ -2,7 +2,12 @@
 // Note: "#version 300 es" must be the very first characters of each shader string.
 
 import {
-  SHADOW_TAPS, VORTEX_ARMS, VORTEX_ARM_TWIST, VORTEX_SPIN, VORTEX_RADIUS,
+  SHADOW_TAPS,
+  VORTEX_ARMS,
+  VORTEX_ARM_TWIST,
+  VORTEX_SPIN,
+  VORTEX_RADIUS,
+  LEAF_HEIGHT,
 } from './config.js';
 
 // Step 10c: how strong the two kinds of light are. Ambient light reaches every surface the same;
@@ -122,6 +127,12 @@ in float vAlong;
 uniform highp float uGrayBox;
 uniform float uLighting;   // 1 = lit (step 10c), 0 = flat colors (L key)
 uniform vec3 uLight;       // unit vector toward the sun
+uniform sampler2D uNormalMap;
+uniform float uBumpStrength;
+uniform sampler2D uGlossMap;     // Contribution 2: per-texel gloss in the red channel
+uniform float uGlossMapping;    // 1 = Blinn-Phong specular from the gloss map (M key)
+uniform float uShininess;       // specular exponent n
+uniform float uSpecularStrength; // k_s
 out vec4 outColor;
 
 const float BLADE_START = 0.16;   // along value where the stem meets the blade (see leafmesh.js)
@@ -138,6 +149,9 @@ void main() {
   // so |y| / halfWidth is exact on the midrib (y = 0) and on the edge (|y| = halfWidth).
   float across = clamp(abs(vY) / max(vHalfWidth, 0.0001), 0.0, 1.0);
 
+  // Leaf UV shared by the normal map and the gloss map (Contribution 1 / 2).
+  vec2 leafUv = vec2(vAlong, vY / ${LEAF_HEIGHT.toFixed(1)} + 0.5);
+
   // Step 10c: light. A real leaf is not flat: it folds along the midrib and its edges curl up, like a
   // shallow V. So each half's surface faces a little away from the midrib, more toward the edge:
   //   tilt = tan(angle from flat) = 0.35 at the midrib (about 19 degrees) up to 0.80 at the edge (39)
@@ -147,10 +161,47 @@ void main() {
   if (uLighting > 0.5) {
     float side = vY >= 0.0 ? 1.0 : -1.0;
     float tilt = 0.35 + 0.45 * across * across;
-    vec3 nLocal = normalize(vec3(0.0, -side * tilt, 1.0));
-    // Rotating (0, ny) by the angle: x = 0 * cos - ny * sin, y = 0 * sin + ny * cos.
-    vec3 n = vec3(-nLocal.y * vRot.y, nLocal.y * vRot.x, nLocal.z);
+
+    // 1. Get the original folded leaf normal.
+    vec3 N0 = normalize(vec3(0.0, -side * tilt, 1.0));
+    vec3 nLocal = N0;
+
+    // 2. Get the normal from the texture if enabled.
+    if (uBumpStrength > 0.0) {
+        vec3 nTan = texture(uNormalMap, leafUv).rgb;
+        nTan = nTan * 2.0 - 1.0;
+
+        // 3. Adjust the strength of the bumps.
+        nTan.xy *= uBumpStrength;
+        nTan = normalize(nTan);
+
+        // 4. Create the tangent frame.
+        vec3 T = vec3(1.0, 0.0, 0.0);
+        vec3 B = cross(N0, T);
+
+        mat3 TBN = mat3(T, B, N0);
+
+        nLocal = normalize(TBN * nTan);
+    }
+
+    // 5. Rotate the normal based on the leaf angle.
+    vec3 n = normalize(vec3(
+        nLocal.x * vRot.x - nLocal.y * vRot.y,
+        nLocal.x * vRot.y + nLocal.y * vRot.x,
+        nLocal.z
+    ));
+
+    // 6. Ambient + diffuse (Lambert), then Contribution 2: Blinn-Phong specular * gloss.
+    //    I = I_a + I_d + g * I_s, with V = (0,0,1) for the top-down camera.
     base *= lightFactor(n, uLight);
+    if (uGlossMapping > 0.5) {
+      float g = texture(uGlossMap, leafUv).r;
+      vec3 H = normalize(uLight + vec3(0.0, 0.0, 1.0));
+      float ndotl = max(dot(n, uLight), 0.0);   // no specular on the dark side
+      float ndoth = max(dot(n, H), 0.0);
+      float spec = pow(ndoth, max(uShininess, 1.0)) * ndotl;
+      base += vec3(uSpecularStrength * g * spec);
+    }
   }
 
   // A little lighter toward the stem end of the leaf, a little darker toward the tip.
@@ -186,7 +237,7 @@ void main() {
 
   // Veins are lighter than the blade around them.
   vec3 veinColor = min(base * 1.3 + vec3(0.05, 0.04, 0.01), vec3(1.0));
-  outColor = vec4(mix(base, veinColor, veinColorMix), vFade);
+  outColor = vec4(min(mix(base, veinColor, veinColorMix), vec3(1.0)), vFade);
 }`;
 
 
@@ -760,4 +811,65 @@ void main() {
     discard;
   }
   outColor = vec4(0.92, 0.94, 0.88, alpha);
+}`;
+
+
+// ---------- Leaf density heatmap (Contribution 3) ----------
+// One full-world square; the fragment shader maps world position to the same crowd cell as crowd.js
+// (cell size 16, origin at world bottom-left). Do not stretch all rows over 900 units: each row is
+// exactly uCellSize tall, matching the physics grid (57 rows cover 912 units; the top strip is partial).
+
+export const heatmapVertex = `#version 300 es
+in vec2 aCorner;
+uniform mat3 uProjection;
+uniform highp vec2 uHalfWorld;
+out vec2 vWorld;
+
+void main() {
+  vWorld = aCorner * uHalfWorld;
+  vec3 clip = uProjection * vec3(vWorld, 1.0);
+  gl_Position = vec4(clip.xy, 0.0, 1.0);
+}`;
+
+export const heatmapFragment = `#version 300 es
+precision mediump float;
+in vec2 vWorld;
+uniform sampler2D uDensity;
+// highp to match the vertex shader (a shared uniform must use the same precision).
+uniform highp vec2 uHalfWorld;   // (800, 450)
+uniform float uCellSize;   // 16
+uniform vec2 uGridSize;    // (cols, rows) as floats
+uniform float uOpacity;    // 0 to 1
+
+out vec4 outColor;
+
+// Density stops match count/(2*cap): 4/16, 8/16, 12/16, 14/16, 16/16 at the default cap of 8.
+vec3 heatRgb(float d) {
+  vec3 blue   = vec3(0.15, 0.40, 0.95);
+  vec3 green  = vec3(0.15, 0.85, 0.30);
+  vec3 yellow = vec3(0.95, 0.90, 0.15);
+  vec3 orange = vec3(0.98, 0.45, 0.08);
+  vec3 red    = vec3(0.95, 0.12, 0.10);
+  if (d < 0.25) return mix(blue, green, d / 0.25);
+  if (d < 0.50) return mix(green, yellow, (d - 0.25) / 0.25);
+  if (d < 0.75) return mix(yellow, orange, (d - 0.50) / 0.25);
+  if (d < 0.875) return mix(orange, red, (d - 0.75) / 0.125);
+  return red;
+}
+
+void main() {
+  // Same cell index as countCells in crowd.js.
+  float cx = floor((vWorld.x + uHalfWorld.x) / uCellSize);
+  float cy = floor((vWorld.y + uHalfWorld.y) / uCellSize);
+  if (cx < 0.0 || cy < 0.0 || cx >= uGridSize.x || cy >= uGridSize.y) {
+    discard;
+  }
+  // Sample the cell center so NEAREST and LINEAR both read the intended cell.
+  vec2 uv = (vec2(cx, cy) + 0.5) / uGridSize;
+  float d = texture(uDensity, uv).r;
+  if (d <= 0.001) {
+    discard;   // empty cell: fully transparent
+  }
+  float alpha = clamp(uOpacity, 0.0, 1.0) * smoothstep(0.0, 0.08, d);
+  outColor = vec4(heatRgb(d), alpha);
 }`;

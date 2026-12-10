@@ -14,6 +14,9 @@
 // (A square stem end would stick out past the collision radius: its corner is farther than half the length.)
 // This works because each edge is a single curve from base to tip, so above any point on the midrib
 // there is exactly one upper and one lower edge point.
+//
+// Contribution 4: every LOD level shares the same width normalization (taken from the High / default
+// sampling) so switching quality does not stretch the blade.
 
 import { LEAF_WIDTH, LEAF_HEIGHT, LEAF_SEGMENTS } from './config.js';
 
@@ -60,6 +63,18 @@ export function bezier(p0, p1, p2, p3, t) {
   ];
 }
 
+// Width scale from the High (default) sampling so Low / Medium / Ultra match the historical High blade.
+function referenceYScale() {
+  let widest = 0;
+  const n = LEAF_SEGMENTS;
+  for (let k = 0; k < n; k++) {
+    const p = bezier(UPPER_EDGE[0], UPPER_EDGE[1], UPPER_EDGE[2], UPPER_EDGE[3], k / n);
+    widest = Math.max(widest, p[1]);
+  }
+  return widest > 0 ? 0.5 / widest : 1;
+}
+const BLADE_Y_SCALE = referenceYScale();
+
 // Build the leaf's triangle strip: { vertices: Float32Array, count } with FLOATS_PER_VERTEX numbers
 // per vertex. length and width are in world units; segments is how many points each edge is sampled at.
 // Bad values fall back to the defaults from config.js. The vertex count is 1 + 2 * segments + 1.
@@ -73,10 +88,9 @@ export function buildLeafMesh(length = LEAF_WIDTH, width = LEAF_HEIGHT, segments
   for (let k = 0; k < n; k++) {
     samples.push(bezier(UPPER_EDGE[0], UPPER_EDGE[1], UPPER_EDGE[2], UPPER_EDGE[3], k / n));
   }
-  // The control points only roughly set the width, so scale the blade's y values to make its widest
-  // sample exactly half the width. Then the leaf fills its box exactly: no guessing.
-  const widest = Math.max(...samples.map((p) => p[1]));
-  const yScale = widest > 0 ? 0.5 / widest : 1;
+  // Shared High-derived yScale: every LOD fills the same blade width instead of re-normalizing
+  // from its own samples (which would stretch Low / Medium relative to High).
+  const yScale = BLADE_Y_SCALE;
 
   const count = 1 + 2 * n + 1;
   const vertices = new Float32Array(count * FLOATS_PER_VERTEX);

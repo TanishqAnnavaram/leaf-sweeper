@@ -3,7 +3,8 @@
 
 import { test, assert, assertClose, report } from './harness.js';
 import { bezier, buildLeafMesh, buildRectMesh, FLOATS_PER_VERTEX } from '../src/leafmesh.js';
-import { LEAF_WIDTH, LEAF_HEIGHT, LEAF_RADIUS, LEAF_SEGMENTS } from '../src/config.js';
+import { LEAF_WIDTH, LEAF_HEIGHT, LEAF_RADIUS, LEAF_SEGMENTS, LOD_QUALITIES } from '../src/config.js';
+import { LOD_ORDER } from '../src/lod.js';
 
 const TOL = 1e-9;
 
@@ -196,6 +197,58 @@ test('bad length, width, or segments fall back to the defaults', () => {
 });
 
 // ---------- The gray-box rectangle (G key) ----------
+
+// ---------- Contribution 4: every LOD quality ----------
+
+for (const name of LOD_ORDER) {
+  const q = LOD_QUALITIES[name];
+  const lodMesh = buildLeafMesh(LEAF_WIDTH, LEAF_HEIGHT, q.segments);
+
+  test(`LOD ${name}: ${q.vertices} vertices and ${q.triangles} triangles`, () => {
+    assert(lodMesh.count === q.vertices, `count ${lodMesh.count}`);
+    assert(lodMesh.count === 1 + 2 * q.segments + 1, `segments ${q.segments}`);
+    assert(stripTriangles(lodMesh).length === q.triangles, `tris ${stripTriangles(lodMesh).length}`);
+  });
+
+  test(`LOD ${name}: finite coords, valid winding, no degenerate triangles`, () => {
+    assert(Array.from(lodMesh.vertices).every(Number.isFinite), 'NaN or Infinity');
+    const tris = stripTriangles(lodMesh);
+    const sign = Math.sign(tris[0]);
+    tris.forEach((a, i) => {
+      assert(Math.sign(a) === sign, `triangle ${i} flipped`);
+      assert(Math.abs(a) > 1e-3, `triangle ${i} area ${a}`);
+    });
+  });
+
+  test(`LOD ${name}: stem/tip, along attribute, and collision radius stay valid`, () => {
+    const tip = vertex(lodMesh, lodMesh.count - 1);
+    const stem = vertex(lodMesh, 0);
+    assertClose(stem.x, -LEAF_WIDTH / 2, 1e-5, 'stem x');
+    assertClose(tip.x, LEAF_WIDTH / 2, 1e-5, 'tip x');
+    assertClose(stem.along, 0, 1e-6, 'stem along');
+    assertClose(tip.along, 1, 1e-6, 'tip along');
+    let far = 0;
+    for (let k = 0; k < lodMesh.count; k++) {
+      const v = vertex(lodMesh, k);
+      far = Math.max(far, Math.hypot(v.x, v.y));
+      assertClose(v.along, v.x / LEAF_WIDTH + 0.5, 1e-6, `along ${k}`);
+    }
+    assert(far <= LEAF_RADIUS + 1e-5, `farthest ${far}`);
+  });
+}
+
+test('LOD levels share High width normalization (High mesh unchanged)', () => {
+  const high = buildLeafMesh(LEAF_WIDTH, LEAF_HEIGHT, LOD_QUALITIES.high.segments);
+  assert(high.count === mesh.count, 'High count');
+  assert(Array.from(high.vertices).every((v, i) => v === mesh.vertices[i]), 'High vertices match default');
+  // Coarser LODs must not stretch past the High blade width.
+  for (const name of ['low', 'medium']) {
+    const m = buildLeafMesh(LEAF_WIDTH, LEAF_HEIGHT, LOD_QUALITIES[name].segments);
+    let maxY = 0;
+    for (let k = 0; k < m.count; k++) maxY = Math.max(maxY, Math.abs(vertex(m, k).y));
+    assert(maxY <= LEAF_HEIGHT / 2 + 1e-4, `${name} half-width ${maxY}`);
+  }
+});
 
 test('the gray-box mesh is the 32 x 19 rectangle as a 4-corner strip', () => {
   const rect = buildRectMesh();

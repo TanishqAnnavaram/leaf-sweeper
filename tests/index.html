@@ -49,13 +49,19 @@
       './voidsteps.test.js',
       './windfield.test.js',
       './bench.test.js',
+      './heatmap.test.js',
+      './lod.test.js',
       './render.test.js',
+      './material.test.js',
     ];
+    // Bust the browser module cache on each full reload so new exports in src/ (e.g. LOD_*)
+    // are not mixed with a stale config.js from an earlier edit this session.
+    const bust = `?v=${Date.now()}`;
     // Importing a test file runs its tests. Each file is loaded on its own, so one broken file
     // does not stop the others, and it is counted as a failed test instead of disappearing.
     for (const file of files) {
       try {
-        await import(file);
+        await import(file + bust);
       } catch (err) {
         console.error(err);
         test('load ' + file, () => { throw err; });

@@ -2,18 +2,22 @@
 // in order: the ground (baked once into a texture), the void, the soft shadows, the leaves (one instanced
 // call), the obstacles, the wind streaks and arrows, and the debug rings. Pure helpers (packLeaves,
 // createProgram, createNoiseTexture) are exported for the tests.
-
+import { generateNormalMap, generateGlossMap } from './material.js';
 import {
   leafVertex, leafFragment, voidVertex, voidFragment, circleVertex, circleFragment,
   groundBakeVertex, groundBakeFragment, groundVertex, groundFragment,
   leafShadowVertex, leafShadowFragment, obstacleShadowVertex, obstacleShadowFragment, blurFragment,
   shadowCompositeFragment, arrowVertex, arrowFragment, streakVertex, streakFragment,
+  heatmapVertex, heatmapFragment,
 } from './shaders.js';
 import { projection, worldRect } from './math.js';
 import {
-  WORLD_WIDTH, WORLD_HEIGHT, LEAF_RADIUS, MAX_LEAVES, GROUND_SEED, SUN_BEARING, SUN_ELEVATION,
-  SHADOW_STRENGTH, SHADOW_BLUR, SHADOW_TAPS, ROCK_HEIGHT, TRUNK_HEIGHT,
+  WORLD_WIDTH, WORLD_HEIGHT, LEAF_WIDTH, LEAF_HEIGHT, LEAF_RADIUS, MAX_LEAVES, GROUND_SEED,
+  SUN_BEARING, SUN_ELEVATION, SHADOW_STRENGTH, SHADOW_BLUR, SHADOW_TAPS, ROCK_HEIGHT, TRUNK_HEIGHT,
+  CROWD_CELL, LOD_QUALITIES, LOD_DEFAULT,
 } from './config.js';
+import { HEATMAP_COLS, HEATMAP_ROWS } from './heatmap.js';
+import { normalizeQuality, qualityStats, LOD_ORDER } from './lod.js';
 import { lightVector, shadowOffset, leafHeight, gaussianWeights } from './lighting.js';
 import { noiseTable } from './noise.js';
 import { buildLeafMesh, buildRectMesh, FLOATS_PER_VERTEX } from './leafmesh.js';
@@ -57,6 +61,42 @@ export function packLeaves(leaves, out) {
     out[o + 6] = leafHeight(speed);
   }
   return count;
+}
+
+// 1. Generate the normal map.
+// 2. Upload the texture to the GPU.
+// 3. Set filtering and generate mipmaps.
+
+function uploadRgbaTexture(gl, map) {
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texImage2D(
+    gl.TEXTURE_2D,
+    0,
+    gl.RGBA8,
+    map.width,
+    map.height,
+    0,
+    gl.RGBA,
+    gl.UNSIGNED_BYTE,
+    map.data
+  );
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  return texture;
+}
+
+export function createNormalTexture(gl) {
+  return uploadRgbaTexture(gl, generateNormalMap(128));
+}
+
+// Contribution 2: gloss map on texture unit 3 (normal map stays on unit 2).
+export function createGlossTexture(gl) {
+  return uploadRgbaTexture(gl, generateGlossMap(128));
 }
 
 // Compile one shader. If the GLSL has an error, throw it so we can see the message.
@@ -136,7 +176,21 @@ export function createRenderer(canvas) {
   const uGrayBox = gl.getUniformLocation(program, 'uGrayBox');
   const uLighting = gl.getUniformLocation(program, 'uLighting');
   const uLight = gl.getUniformLocation(program, 'uLight');
+  const uNormalMap = gl.getUniformLocation(program, 'uNormalMap');
+  const uBumpStrength = gl.getUniformLocation(program, 'uBumpStrength');
+  const uGlossMap = gl.getUniformLocation(program, 'uGlossMap');
+  const uGlossMapping = gl.getUniformLocation(program, 'uGlossMapping');
+  const uShininess = gl.getUniformLocation(program, 'uShininess');
+  const uSpecularStrength = gl.getUniformLocation(program, 'uSpecularStrength');
 
+  const normalTexture = createNormalTexture(gl);
+  const glossTexture = createGlossTexture(gl);
+
+  let normalMapping = false;
+  let bumpStrength = 1.0;
+  let glossMapping = false;
+  let shininess = 32;
+  let specularStrength = 0.35;
   // Per-leaf data, 7 floats per leaf. Made once at full size (MAX_LEAVES leaves = 280 KB),
   // then refilled every frame. DYNAMIC = "we will change this often", a hint for the driver.
   const leafData = new Float32Array(MAX_LEAVES * FLOATS_PER_LEAF);
@@ -180,8 +234,16 @@ export function createRenderer(canvas) {
     return { vao, count: mesh.count };
   }
 
-  // Step 10a: the Bézier leaf (26 vertices) and, for the G key, the gray-box rectangle (4 corners).
-  const leafShape = leafVao(buildLeafMesh());
+  // Contribution 4: one Bézier mesh per quality level (Low / Medium / High / Ultra). All share leafBuffer.
+  // High (12 segments, 26 vertices) is the historical default. Switching quality only rebinds VAOs.
+  const leafShapes = Object.create(null);
+  for (const name of LOD_ORDER) {
+    const q = LOD_QUALITIES[name];
+    leafShapes[name] = leafVao(buildLeafMesh(LEAF_WIDTH, LEAF_HEIGHT, q.segments));
+  }
+  let leafQuality = LOD_DEFAULT;
+  let leafShape = leafShapes[leafQuality];
+  // Step 10a gray-box rectangle (G key): 4 corners, unchanged by LOD.
   const rectShape = leafVao(buildRectMesh());
   let grayBox = false;
 
@@ -483,6 +545,32 @@ export function createRenderer(canvas) {
     lighting = Boolean(on);
   }
 
+  function setNormalMapping(on) {
+    normalMapping = Boolean(on);
+  }
+
+  function setBumpStrength(value) {
+    if (Number.isFinite(value)) {
+      bumpStrength = Math.min(2, Math.max(0, value));
+    }
+  }
+
+  function setGlossMapping(on) {
+    glossMapping = Boolean(on);
+  }
+
+  function setShininess(value) {
+    if (Number.isFinite(value)) {
+      shininess = Math.min(128, Math.max(1, value));
+    }
+  }
+
+  function setSpecularStrength(value) {
+    if (Number.isFinite(value)) {
+      specularStrength = Math.min(1, Math.max(0, value));
+    }
+  }
+
   // Change the sun and the shadows: { bearing, elevation, strength, blur } (any of them).
   // Missing or broken values keep the current ones; strength is kept in [0, 1] and blur in [0, 8].
   function setLight(settings) {
@@ -503,24 +591,53 @@ export function createRenderer(canvas) {
   }
 
   // Shadow casters: the leaf mesh, moved by each leaf's height. Its own VAO, because this program's
-  // attribute locations are not the leaf program's.
+  // attribute locations are not the leaf program's. Contribution 4: one shadow VAO per LOD level,
+  // sharing the same instance buffer as the visible leaves.
   const leafShadowProgram = createProgram(gl, leafShadowVertex, leafShadowFragment);
   const lsProjection = gl.getUniformLocation(leafShadowProgram, 'uProjection');
   const lsShadowDir = gl.getUniformLocation(leafShadowProgram, 'uShadowDir');
-  const leafShadowVao = gl.createVertexArray();
-  {
-    const mesh = buildLeafMesh();
-    gl.bindVertexArray(leafShadowVao);
+  const lsPosition = gl.getAttribLocation(leafShadowProgram, 'aPosition');
+  const lsLeaf = gl.getAttribLocation(leafShadowProgram, 'aLeaf');
+  const lsFade = gl.getAttribLocation(leafShadowProgram, 'aFade');
+  const lsHeight = gl.getAttribLocation(leafShadowProgram, 'aHeight');
+  function leafShadowShape(mesh) {
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
     const meshBuffer = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, meshBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, mesh.vertices, gl.STATIC_DRAW);
-    attribute(gl.getAttribLocation(leafShadowProgram, 'aPosition'), 2, FLOATS_PER_VERTEX * 4, 0, 0);
+    attribute(lsPosition, 2, FLOATS_PER_VERTEX * 4, 0, 0);
     gl.bindBuffer(gl.ARRAY_BUFFER, leafBuffer);
     const ls = FLOATS_PER_LEAF * 4;
-    attribute(gl.getAttribLocation(leafShadowProgram, 'aLeaf'), 4, ls, 0, 1);
-    attribute(gl.getAttribLocation(leafShadowProgram, 'aFade'), 1, ls, 16, 1);
-    attribute(gl.getAttribLocation(leafShadowProgram, 'aHeight'), 1, ls, 24, 1);   // the 7th float
+    attribute(lsLeaf, 4, ls, 0, 1);
+    attribute(lsFade, 1, ls, 16, 1);
+    attribute(lsHeight, 1, ls, 24, 1);   // the 7th float
     gl.bindVertexArray(null);
+    return { vao, count: mesh.count };
+  }
+  const leafShadowShapes = Object.create(null);
+  for (const name of LOD_ORDER) {
+    const q = LOD_QUALITIES[name];
+    leafShadowShapes[name] = leafShadowShape(buildLeafMesh(LEAF_WIDTH, LEAF_HEIGHT, q.segments));
+  }
+  let leafShadowShapeActive = leafShadowShapes[leafQuality];
+
+  // Select the leaf + shadow mesh for a quality level. Invalid names fall back to High.
+  // Does not recreate GPU buffers — only swaps which prebuilt VAO is drawn.
+  function setLeafQuality(quality) {
+    const q = normalizeQuality(quality);
+    leafQuality = q;
+    leafShape = leafShapes[q];
+    leafShadowShapeActive = leafShadowShapes[q];
+    return q;
+  }
+
+  function getLeafQuality() {
+    return leafQuality;
+  }
+
+  function leafMeshStats() {
+    return qualityStats(leafQuality);
   }
 
   // Shadow casters: obstacles as capsules, from the obstacle buffer.
@@ -621,8 +738,8 @@ export function createRenderer(canvas) {
       gl.useProgram(leafShadowProgram);
       gl.uniformMatrix3fv(lsProjection, false, proj);
       gl.uniform2f(lsShadowDir, dir[0], dir[1]);
-      gl.bindVertexArray(leafShadowVao);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, leafShape.count, leafCount);
+      gl.bindVertexArray(leafShadowShapeActive.vao);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, leafShadowShapeActive.count, leafCount);
     }
     if (obstacleCount > 0) {
       gl.useProgram(obstacleShadowProgram);
@@ -823,6 +940,95 @@ export function createRenderer(canvas) {
     }
   }
 
+  // ---------- Leaf density heatmap (Contribution 3) ----------
+  const heatmapProgram = createProgram(gl, heatmapVertex, heatmapFragment);
+  const hmCorner = gl.getAttribLocation(heatmapProgram, 'aCorner');
+  const hmProjection = gl.getUniformLocation(heatmapProgram, 'uProjection');
+  const hmHalfWorld = gl.getUniformLocation(heatmapProgram, 'uHalfWorld');
+  const hmDensity = gl.getUniformLocation(heatmapProgram, 'uDensity');
+  const hmCellSize = gl.getUniformLocation(heatmapProgram, 'uCellSize');
+  const hmGridSize = gl.getUniformLocation(heatmapProgram, 'uGridSize');
+  const hmOpacity = gl.getUniformLocation(heatmapProgram, 'uOpacity');
+  const heatmapVao = squareVao(hmCorner);
+
+  const densityTexture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, densityTexture);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(
+    gl.TEXTURE_2D, 0, gl.R8, HEATMAP_COLS, HEATMAP_ROWS, 0,
+    gl.RED, gl.UNSIGNED_BYTE, null
+  );
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.bindTexture(gl.TEXTURE_2D, null);
+
+  let heatmapEnabled = false;
+  let heatmapOpacity = 0.5;
+  let heatmapSmooth = false;
+  let heatmapHasData = false;
+
+  function setHeatmapEnabled(on) {
+    heatmapEnabled = Boolean(on);
+  }
+
+  function setHeatmapOpacity(value) {
+    if (Number.isFinite(value)) {
+      heatmapOpacity = Math.min(1, Math.max(0, value));
+    }
+  }
+
+  function setHeatmapSmooth(on) {
+    heatmapSmooth = Boolean(on);
+    const filter = heatmapSmooth ? gl.LINEAR : gl.NEAREST;
+    gl.bindTexture(gl.TEXTURE_2D, densityTexture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  // Upload packed density { width, height, data: Uint8Array }, or null to clear.
+  function setHeatmapDensity(packed) {
+    if (!packed || !(packed.data instanceof Uint8Array)) {
+      heatmapHasData = false;
+      return;
+    }
+    const w = packed.width | 0;
+    const h = packed.height | 0;
+    if (w !== HEATMAP_COLS || h !== HEATMAP_ROWS || packed.data.length < w * h) {
+      heatmapHasData = false;
+      return;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, densityTexture);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texSubImage2D(
+      gl.TEXTURE_2D, 0, 0, 0, w, h,
+      gl.RED, gl.UNSIGNED_BYTE, packed.data
+    );
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    heatmapHasData = true;
+  }
+
+  function drawHeatmap(proj) {
+    if (!heatmapEnabled || !heatmapHasData || grayBox) {
+      return;
+    }
+    gl.useProgram(heatmapProgram);
+    gl.uniformMatrix3fv(hmProjection, false, proj);
+    gl.uniform2f(hmHalfWorld, WORLD_WIDTH / 2, WORLD_HEIGHT / 2);
+    gl.uniform1f(hmCellSize, CROWD_CELL);
+    gl.uniform2f(hmGridSize, HEATMAP_COLS, HEATMAP_ROWS);
+    gl.uniform1f(hmOpacity, heatmapOpacity);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, densityTexture);
+    gl.uniform1i(hmDensity, 0);
+    gl.bindVertexArray(heatmapVao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindVertexArray(null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
   // Match the canvas's real pixel size to the screen, so it stays sharp on high-resolution displays.
   function resize() {
     const dpr = window.devicePixelRatio || 1;
@@ -971,6 +1177,9 @@ export function createRenderer(canvas) {
       timed('shadows', () => drawShadowComposite());
     }
 
+    // Contribution 3: density heatmap under the leaves so piles stay readable.
+    timed('heatmap', () => drawHeatmap(proj));
+
     if (leafCount > 0) {
       timed('leaves', () => drawLeaves(proj));
     }
@@ -989,6 +1198,22 @@ export function createRenderer(canvas) {
     gl.uniform1f(uGrayBox, grayBox ? 1 : 0);
     gl.uniform1f(uLighting, lit() ? 1 : 0);
     gl.uniform3fv(uLight, light);
+    // Bind the normal map to texture unit 2 and the gloss map to unit 3.
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, normalTexture);
+    gl.uniform1i(uNormalMap, 2);
+    gl.uniform1f(uBumpStrength, normalMapping ? bumpStrength : 0);
+
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, glossTexture);
+    gl.uniform1i(uGlossMap, 3);
+    // Specular needs lighting; gray-box and L-off stay matte even if M is on.
+    gl.uniform1f(uGlossMapping, lit() && glossMapping ? 1 : 0);
+    gl.uniform1f(uShininess, shininess);
+    gl.uniform1f(uSpecularStrength, specularStrength);
+
+    // Restore texture unit 0 for the other render passes.
+    gl.activeTexture(gl.TEXTURE0);
     const shape = grayBox ? rectShape : leafShape;
     gl.bindVertexArray(shape.vao);
     // The shape's vertices as one strip (24 triangles for the leaf, 2 for the rectangle),
@@ -999,7 +1224,10 @@ export function createRenderer(canvas) {
 
   return {
     gl, render, setLeaves, setVoid, setObstacles, setDebug, setGrayBox, setLighting, setLight,
+    setNormalMapping, setBumpStrength, setGlossMapping, setShininess, setSpecularStrength,
     setArrows, setStreaks, setGpuTiming, gpuTimes,
+    setHeatmapEnabled, setHeatmapOpacity, setHeatmapSmooth, setHeatmapDensity,
+    setLeafQuality, getLeafQuality, leafMeshStats,
     groundBakes: () => bakes,                // how many times the ground was baked (for tests)
     shadowBuilds: () => shadowBuildCount,    // how many times the shadow buffer was made (for tests)
   };

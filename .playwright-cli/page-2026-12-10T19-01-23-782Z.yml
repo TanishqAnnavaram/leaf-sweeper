@@ -1,0 +1,11 @@
+- generic [active] [ref=e1]:
+  - generic: FPS -- frame -- ms work -- ms leaves 1000 LOD High verts 52000 tris 48000
+  - generic:
+    - generic: Cleared 0 / 1000
+    - generic: 0:00.0
+    - button "Reset" [ref=e3] [cursor=pointer]
+    - button "+100" [ref=e4] [cursor=pointer]
+  - generic "Wind direction and strength" [ref=e5]:
+    - img [aria-hidden] [ref=e6]:
+      - generic [ref=e8]: "N"
+    - generic [ref=e11]: Calm

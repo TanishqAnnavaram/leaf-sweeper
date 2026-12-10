@@ -10,7 +10,14 @@ import { perlinGlsl } from '../src/shaders.js';
 import { createNoise, noiseTable } from '../src/noise.js';
 import { watchContextLoss } from '../src/contextloss.js';
 import { projection, transformPoint } from '../src/math.js';
-import { WORLD_WIDTH, WORLD_HEIGHT, MAX_LEAVES, LEAF_WIDTH, LEAF_HEIGHT, GROUND_SEED, WIND_MAX_SPEED } from '../src/config.js';
+import {
+  WORLD_WIDTH, WORLD_HEIGHT, MAX_LEAVES, LEAF_WIDTH, LEAF_HEIGHT, GROUND_SEED, WIND_MAX_SPEED,
+  CROWD_CELL, LOD_QUALITIES, LOD_DEFAULT,
+} from '../src/config.js';
+import {
+  createHeatmapBuffer, encodeDensity, densityFromCount, HEATMAP_COLS, HEATMAP_ROWS,
+} from '../src/heatmap.js';
+import { LOD_ORDER } from '../src/lod.js';
 import { buildLeafMesh, FLOATS_PER_VERTEX } from '../src/leafmesh.js';
 import { createLeaf, stepLeaf, spawnLeaves, createWind } from '../src/physics.js';
 import { createLoop } from '../src/loop.js';
@@ -1372,4 +1379,310 @@ test('render 11: GPU timing: off by default; when on, it reports per-pass times 
   renderer.setGpuTiming(false);
   renderer.render();
   assert(renderer.gl.getError() === renderer.gl.NO_ERROR, 'gl.getError() reported a problem');
+});
+test('normal mapping changes leaf lighting', () => {
+  const canvas = makeCanvas(800, 450);
+  const renderer = createRenderer(canvas);
+
+  renderer.setLeaves([{
+    x: 400,
+    y: 0,
+    angle: 0,
+    scale: 5,
+    fade: 1,
+    tint: 0.5
+  }]);
+
+  function sampleLeaf() {
+    const colors = [];
+
+    for (let x = -30; x <= 30; x += 5) {
+      for (let y = -15; y <= 15; y += 5) {
+        colors.push(
+          ...pixelAtWorld(renderer, canvas, 400 + x, y)
+        );
+      }
+    }
+
+    return colors;
+  }
+
+  renderer.setLighting(true);
+  renderer.setNormalMapping(false);
+  renderer.render();
+
+  const original = sampleLeaf();
+
+  renderer.setNormalMapping(true);
+  renderer.setBumpStrength(2);
+  renderer.render();
+
+  const mapped = sampleLeaf();
+
+  assert(
+    mapped.some((v, i) => Math.abs(v - original[i]) > 3),
+    'Normal mapping did not change the lighting'
+  );
+
+  renderer.setBumpStrength(0);
+  renderer.render();
+
+  const disabled = sampleLeaf();
+
+  assert(
+    disabled.every((v, i) => Math.abs(v - original[i]) <= 1),
+    'Zero bump strength did not restore original lighting'
+  );
+});
+
+// ---------- Contribution 2: gloss mapping / Blinn-Phong specular ----------
+
+test('render gloss: specular highlights change the leaf when gloss mapping is on', () => {
+  const canvas = makeCanvas(800, 450);
+  const renderer = createRenderer(canvas);
+  // Stationary leaf; light, rotation, and camera stay fixed between samples.
+  renderer.setLeaves([{
+    x: 400, y: 0, angle: 0, scale: 5, fade: 1, tint: 0.5, vx: 0, vy: 0,
+  }]);
+
+  function sampleLeaf() {
+    const colors = [];
+    for (let x = -30; x <= 30; x += 5) {
+      for (let y = -15; y <= 15; y += 5) {
+        colors.push(...pixelAtWorld(renderer, canvas, 400 + x, y));
+      }
+    }
+    return colors;
+  }
+
+  renderer.setLighting(true);
+  renderer.setNormalMapping(false);   // folded-leaf normal only; gloss still works
+  renderer.setGlossMapping(false);
+  renderer.setShininess(32);
+  renderer.setSpecularStrength(0.35);
+  renderer.render();
+  const off = sampleLeaf();
+
+  renderer.setGlossMapping(true);
+  renderer.setSpecularStrength(1);
+  renderer.setShininess(8);           // broad highlight so more pixels pick it up
+  renderer.render();
+  const on = sampleLeaf();
+
+  assert(
+    on.some((v, i) => v > off[i] + 3),
+    'Gloss mapping did not brighten any leaf pixels (no specular)'
+  );
+
+  renderer.setGlossMapping(false);
+  renderer.render();
+  const offAgain = sampleLeaf();
+  assert(
+    offAgain.every((v, i) => Math.abs(v - off[i]) <= 1),
+    'Turning gloss off did not restore the diffuse-only look'
+  );
+  assert(renderer.gl.getError() === renderer.gl.NO_ERROR, 'gl.getError() reported a problem');
+});
+
+test('render gloss: no specular when lighting is off, even if gloss mapping is on', () => {
+  const canvas = makeCanvas(800, 450);
+  const renderer = createRenderer(canvas);
+  renderer.setLeaves([{
+    x: 400, y: 0, angle: 0, scale: 5, fade: 1, tint: 0.5,
+  }]);
+
+  function sample() {
+    return pixelAtWorld(renderer, canvas, 400, 0);
+  }
+
+  renderer.setLighting(false);
+  renderer.setGlossMapping(false);
+  renderer.render();
+  const a = sample();
+
+  renderer.setGlossMapping(true);
+  renderer.setSpecularStrength(1);
+  renderer.render();
+  const b = sample();
+
+  assertColor(b, a, 'gloss with lighting off should not change the leaf');
+});
+
+// ---------- Contribution 3: density heatmap ----------
+
+// Build a density texture with one hot cell and upload it.
+function uploadHeatCell(renderer, cx, cy, count, capacity = 8) {
+  const buf = createHeatmapBuffer();
+  buf.data.fill(0);
+  buf.data[cy * buf.width + cx] = encodeDensity(densityFromCount(count, capacity));
+  renderer.setHeatmapDensity(buf);
+  renderer.setHeatmapEnabled(true);
+  renderer.setHeatmapOpacity(1);
+  renderer.setHeatmapSmooth(false);
+}
+
+// World point at the center of crowd cell (cx, cy).
+function cellCenter(cx, cy) {
+  return {
+    x: -WORLD_WIDTH / 2 + (cx + 0.5) * CROWD_CELL,
+    y: -WORLD_HEIGHT / 2 + (cy + 0.5) * CROWD_CELL,
+  };
+}
+
+test('render heatmap: empty cells stay transparent (ground unchanged)', () => {
+  const d = drawGround(800, 450);
+  const before = d.at(0, 0);
+  const buf = createHeatmapBuffer();
+  buf.data.fill(0);
+  d.renderer.setLeaves([]);
+  d.renderer.setHeatmapDensity(buf);
+  d.renderer.setHeatmapEnabled(true);
+  d.renderer.setHeatmapOpacity(1);
+  d.renderer.render();
+  assertColor(d.at(0, 0), before, 'empty heatmap must not tint the ground');
+});
+
+test('render heatmap: a packed cell tints its world position (not flipped)', () => {
+  const canvas = makeCanvas(1600, 900);
+  const renderer = createRenderer(canvas);
+  renderer.setLighting(false);
+  renderer.setLeaves([]);
+  renderer.setGrayBox(false);
+
+  // Four corner-ish cells: detects flipped UVs or stretched rows.
+  const samples = [
+    { cx: 2, cy: 2, count: 16 },
+    { cx: HEATMAP_COLS - 3, cy: 2, count: 4 },
+    { cx: 2, cy: HEATMAP_ROWS - 3, count: 8 },
+    { cx: HEATMAP_COLS - 3, cy: HEATMAP_ROWS - 3, count: 12 },
+  ];
+
+  for (const s of samples) {
+    uploadHeatCell(renderer, s.cx, s.cy, s.count);
+    renderer.render();
+    const { x, y } = cellCenter(s.cx, s.cy);
+    const c = pixelAtWorld(renderer, canvas, x, y);
+    const dens = densityFromCount(s.count, 8);
+    if (dens >= 0.9) {
+      assert(c[0] > c[2] && c[0] > 120, `severe overcrowding at (${s.cx},${s.cy}): (${c})`);
+    } else if (dens >= 0.7) {
+      assert(c[0] > 100 && c[1] > 60, `overcrowded at (${s.cx},${s.cy}): (${c})`);
+    } else if (dens >= 0.4) {
+      assert(c[1] > c[0] || c[1] > 80, `capacity density at (${s.cx},${s.cy}): (${c})`);
+    } else {
+      assert(c[2] > 60 || c[1] > 60, `low density at (${s.cx},${s.cy}): (${c})`);
+    }
+  }
+
+  const clear = createHeatmapBuffer();
+  renderer.setHeatmapDensity(clear);
+  renderer.render();
+  const ground = pixelAtWorld(renderer, canvas, 0, 0);
+  renderer.setHeatmapEnabled(false);
+  renderer.render();
+  assertColor(pixelAtWorld(renderer, canvas, 0, 0), ground, 'disabled heatmap');
+  assert(renderer.gl.getError() === renderer.gl.NO_ERROR, 'gl.getError() reported a problem');
+});
+
+test('render heatmap: H-off draws no heatmap pass tint', () => {
+  const canvas = makeCanvas(800, 450);
+  const renderer = createRenderer(canvas);
+  renderer.setLeaves([]);
+  renderer.setLighting(false);
+  renderer.render();
+  const before = pixelAtWorld(renderer, canvas, 0, 0);
+  uploadHeatCell(renderer, Math.floor(HEATMAP_COLS / 2), Math.floor(HEATMAP_ROWS / 2), 16);
+  renderer.setHeatmapEnabled(false);
+  renderer.render();
+  assertColor(pixelAtWorld(renderer, canvas, 0, 0), before, 'heatmap disabled');
+});
+
+// ---------- Contribution 4: adaptive leaf mesh LOD ----------
+
+test('render LOD: default quality is High (26 vertices)', () => {
+  const canvas = makeCanvas(400, 225);
+  const renderer = createRenderer(canvas);
+  assert(renderer.getLeafQuality() === LOD_DEFAULT, `quality ${renderer.getLeafQuality()}`);
+  assert(renderer.leafMeshStats().vertices === LOD_QUALITIES.high.vertices, 'vertices');
+});
+
+test('render LOD: each quality renders a leaf and invalid names fall back to High', () => {
+  const canvas = makeCanvas(800, 450);
+  const renderer = createRenderer(canvas);
+  renderer.setLighting(false);
+  renderer.setLeaves([{ x: 0, y: 0, angle: 0, scale: 1, fade: 1, tint: 0.5 }]);
+  for (const name of LOD_ORDER) {
+    assert(renderer.setLeafQuality(name) === name, `set ${name}`);
+    assert(renderer.leafMeshStats().vertices === LOD_QUALITIES[name].vertices, `${name} verts`);
+    renderer.render();
+    assert(renderer.gl.getError() === renderer.gl.NO_ERROR, `gl error after ${name}`);
+    const c = pixelAtWorld(renderer, canvas, 0, 0);
+    assert(c[0] > 40, `${name} leaf not drawn (${c})`);
+  }
+  assert(renderer.setLeafQuality('nope') === 'high', 'fallback');
+  assert(renderer.getLeafQuality() === 'high', 'still high');
+});
+
+test('render LOD: High look matches the historical default mesh', () => {
+  const canvas = makeCanvas(800, 450);
+  const renderer = createRenderer(canvas);
+  renderer.setLighting(false);
+  renderer.setLeafQuality('high');
+  renderer.setLeaves([{ x: 0, y: 0, angle: 0, scale: 1, fade: 1, tint: 0.5 }]);
+  renderer.render();
+  const high = pixelAtWorld(renderer, canvas, 0, 0);
+  // Switching away and back must restore the same High pixel (no buffer recreation side effects).
+  renderer.setLeafQuality('low');
+  renderer.render();
+  renderer.setLeafQuality('high');
+  renderer.render();
+  assertColor(pixelAtWorld(renderer, canvas, 0, 0), high, 'High restored');
+});
+
+test('render LOD: gray-box mode still works while a non-High quality is selected', () => {
+  const canvas = makeCanvas(800, 450);
+  const renderer = createRenderer(canvas);
+  renderer.setLeafQuality('low');
+  renderer.setGrayBox(true);
+  renderer.setLighting(false);
+  renderer.setLeaves([{ x: 0, y: 0, angle: 0, scale: 1, fade: 1, tint: 0.5 }]);
+  renderer.render();
+  assertLeafColor(pixelAtWorld(renderer, canvas, 0, 0), 'gray-box center');
+  assert(renderer.gl.getError() === renderer.gl.NO_ERROR, 'gl error');
+});
+
+test('render LOD: normal map, gloss, heatmap, and lighting work at every quality', () => {
+  const canvas = makeCanvas(800, 450);
+  const renderer = createRenderer(canvas);
+  renderer.setLeaves([{ x: 0, y: 0, angle: 0, scale: 1, fade: 1, tint: 0.5 }]);
+  const heat = createHeatmapBuffer();
+  heat.data.fill(0);
+  heat.data[Math.floor(HEATMAP_COLS / 2) + Math.floor(HEATMAP_ROWS / 2) * HEATMAP_COLS] = encodeDensity(0.5);
+  for (const name of LOD_ORDER) {
+    renderer.setLeafQuality(name);
+    renderer.setLighting(true);
+    renderer.setNormalMapping(true);
+    renderer.setGlossMapping(true);
+    renderer.setHeatmapEnabled(true);
+    renderer.setHeatmapDensity(heat);
+    renderer.render();
+    assert(renderer.gl.getError() === renderer.gl.NO_ERROR, `effects at ${name}`);
+    const c = pixelAtWorld(renderer, canvas, 0, 0);
+    assert(c.some((v) => v > 0), `${name} drew something`);
+  }
+});
+
+test('render LOD: repeated quality changes do not recreate shadow buffers', () => {
+  const canvas = makeCanvas(400, 225);
+  const renderer = createRenderer(canvas);
+  renderer.setLighting(true);
+  renderer.setLeaves([{ x: 0, y: 0, angle: 0, scale: 1, fade: 1, tint: 0.5, vx: 200, vy: 0 }]);
+  renderer.render();
+  const builds = renderer.shadowBuilds();
+  for (let i = 0; i < 8; i++) {
+    renderer.setLeafQuality(LOD_ORDER[i % LOD_ORDER.length]);
+    renderer.render();
+  }
+  assert(renderer.shadowBuilds() === builds, `shadow rebuilds ${renderer.shadowBuilds()} vs ${builds}`);
+  assert(renderer.gl.getError() === renderer.gl.NO_ERROR, 'gl error after cycling');
 });
